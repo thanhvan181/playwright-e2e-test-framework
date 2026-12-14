@@ -1,0 +1,179 @@
+name: Playwright Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 1 * * 1-5' # nightly cross-browser regression, Mon–Fri 01:00 UTC
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# Works out of the box on a fork; override with repository Variables/Secrets.
+env:
+  BASE_URL: ${{ vars.BASE_URL || 'https://automationexercise.com' }}
+  API_BASE_URL: ${{ vars.API_BASE_URL || 'https://automationexercise.com/api/' }}
+  DEFAULT_PASSWORD: ${{ secrets.DEFAULT_PASSWORD || 'Ci_Pipeline_123!' }}
+
+jobs:
+  # ─── 1. Static checks: fail fast before spending minutes on browsers ───
+  quality:
+    name: Typecheck · Lint · Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+
+  # ─── 2. API tests: no browser, seconds to run ───
+  api:
+    name: API tests
+    needs: quality
+    runs-on: ubuntu-latest
+    container: mcr.microsoft.com/playwright:v1.66.0-noble
+    env:
+      PLAYWRIGHT_BLOB_OUTPUT_NAME: report-api.zip
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci
+      - run: npx playwright test --project=api
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: results-api
+          path: |
+            blob-report
+            allure-results
+          retention-days: 7
+
+  # ─── 3. UI + E2E tests: sharded; all 3 engines on the nightly run ───
+  ui:
+    name: UI · ${{ matrix.project }} · shard ${{ matrix.shard }}
+    needs: quality
+    runs-on: ubuntu-latest
+    container:
+      image: mcr.microsoft.com/playwright:v1.66.0-noble
+      options: --ipc=host
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJSON(github.event_name == 'schedule' && '["chromium","firefox","webkit"]' || '["chromium"]') }}
+        shard: [1/2, 2/2]
+    env:
+      PLAYWRIGHT_BLOB_OUTPUT_NAME: report-${{ matrix.project }}-${{ strategy.job-index }}.zip
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci
+      - run: npx playwright test --project=${{ matrix.project }} --shard=${{ matrix.shard }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: results-${{ matrix.project }}-${{ strategy.job-index }}
+          path: |
+            blob-report
+            allure-results
+          retention-days: 7
+
+  # ─── 4. Visual regression: same Linux image the baselines were made in ───
+  visual:
+    name: Visual regression
+    needs: quality
+    runs-on: ubuntu-latest
+    container:
+      image: mcr.microsoft.com/playwright:v1.66.0-noble
+      options: --ipc=host
+    env:
+      PLAYWRIGHT_BLOB_OUTPUT_NAME: report-visual.zip
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check for baselines
+        id: baselines
+        run: |
+          if [ -d tests/visual/__screenshots__ ]; then echo "found=true" >> "$GITHUB_OUTPUT"
+          else echo "::notice::No visual baselines committed yet; run 'npm run visual:update' and commit them."; fi
+      - run: npm ci
+        if: steps.baselines.outputs.found == 'true'
+      - run: npx playwright test --project=visual
+        if: steps.baselines.outputs.found == 'true'
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: results-visual
+          path: |
+            blob-report
+            allure-results
+          retention-days: 7
+
+  # ─── 5. One HTML report + one Allure report for the whole run ───
+  report:
+    name: Merge reports
+    needs: [api, ui, visual]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          path: all-results
+          merge-multiple: true
+      - name: Merge Playwright HTML report
+        run: npx playwright merge-reports --reporter html ./all-results/blob-report
+      - name: Generate Allure report
+        run: npx allure generate ./all-results/allure-results -o ./allure-report --clean
+      - uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: playwright-report
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: allure-report
+          path: allure-report
+          retention-days: 14
+      - name: Assemble Pages site
+        if: ${{ github.ref == 'refs/heads/main' && vars.PUBLISH_REPORTS == 'true' }}
+        run: |
+          mkdir -p site
+          cp -r allure-report site/allure
+          cp -r playwright-report site/playwright
+          cat > site/index.html <<'HTML'
+          <!doctype html><meta charset="utf-8"><title>Test reports</title>
+          <h1>Latest test reports (main)</h1>
+          <ul><li><a href="allure/">Allure report</a></li><li><a href="playwright/">Playwright HTML report</a></li></ul>
+          HTML
+      - uses: actions/upload-pages-artifact@v3
+        if: ${{ github.ref == 'refs/heads/main' && vars.PUBLISH_REPORTS == 'true' }}
+        with:
+          path: site
+
+  # ─── 6. Optional: publish reports to GitHub Pages (set repo variable PUBLISH_REPORTS=true) ───
+  deploy-reports:
+    name: Publish reports
+    needs: report
+    if: ${{ github.ref == 'refs/heads/main' && vars.PUBLISH_REPORTS == 'true' && !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

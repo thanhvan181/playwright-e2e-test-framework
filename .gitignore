@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Environment files (only the example is committed)
+env/.env.*
+!env/.env.example
+.env
+
+# Auth state — contains session cookies
+.auth/
+
+# Playwright artefacts
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
+# Allure
+allure-results/
+allure-report/
+
+# OS / editor
+.DS_Store
+.idea/
+*.log
